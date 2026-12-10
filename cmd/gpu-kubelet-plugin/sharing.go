@@ -22,6 +22,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -32,6 +33,7 @@ import (
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
+	resourceapi "k8s.io/api/resource/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -53,8 +55,9 @@ import (
 const (
 	MpsControlFilesDirName       = "mps"
 	MpsControlDaemonTemplatePath = "/templates/mps-control-daemon.tmpl.yaml"
-	MpsControlDaemonNameFmt      = "mps-control-daemon-%v" // Fill with ClaimUID
+	MpsControlDaemonNameFmt      = "mps-control-daemon-%v" // Fill with the daemon ID
 	MpsDefaultShmMountPath       = "/dev/shm"
+	MpsConfigHashAnnotation      = DriverName + "/mps-config-hash"
 
 	// driverRootMountDir is the directory where the driver root is mounted inside the kubelet plugin container.
 	driverRootMountDir = "/driver-root"
@@ -167,9 +170,7 @@ func NewMpsManager(config *Config, deviceLib *deviceLib, hostDriverRoot, templat
 	}
 }
 
-func (m *MpsManager) NewMpsControlDaemon(claimUID string, devices UUIDProvider) *MpsControlDaemon {
-	id := m.GetMpsControlDaemonID(claimUID, devices)
-
+func (m *MpsManager) NewMpsControlDaemon(id string, devices UUIDProvider) *MpsControlDaemon {
 	return &MpsControlDaemon{
 		id:        id,
 		nodeName:  m.config.flags.nodeName,
@@ -190,16 +191,46 @@ func (m *MpsManager) GetMpsControlDaemonID(claimUID string, devices UUIDProvider
 	return fmt.Sprintf("%s-%s", claimUID, hex.EncodeToString(hash[:])[:5])
 }
 
-func (m *MpsManager) IsControlDaemonStarted(ctx context.Context, id string) (bool, error) {
-	name := fmt.Sprintf(MpsControlDaemonNameFmt, id)
-	_, err := m.config.clientsets.Core.AppsV1().Deployments(m.config.flags.namespace).Get(ctx, name, metav1.GetOptions{})
-	if errors.IsNotFound(err) {
-		return false, nil
-	}
+// SharedMpsControlDaemonID returns the ID of the MPS control daemon that all
+// claims on one device share when consumable shares is enabled. It is
+// derived from the node and device only, so every claim finds the same daemon.
+func (m *MpsManager) SharedMpsControlDaemonID(deviceUUID string) string {
+	hash := sha256.Sum256([]byte(m.config.flags.nodeName + "/" + deviceUUID))
+	return "shared-" + hex.EncodeToString(hash[:])[:16]
+}
+
+// DeleteNodeControlDaemons deletes all MPS control daemons of this node. Call
+// it when the checkpoint is reset: no claim references these daemons anymore,
+// and after a reboot their host state (tmpfs mount, compute mode) is gone.
+func (m *MpsManager) DeleteNodeControlDaemons(ctx context.Context) error {
+	deployments, err := m.config.clientsets.Core.AppsV1().Deployments(m.config.flags.namespace).List(ctx, metav1.ListOptions{})
 	if err != nil {
-		return false, fmt.Errorf("failed to get deployment: %w", err)
+		return fmt.Errorf("failed to list deployments: %w", err)
 	}
-	return true, nil
+
+	prefix := fmt.Sprintf(MpsControlDaemonNameFmt, "")
+	deletePolicy := metav1.DeletePropagationForeground
+	for _, d := range deployments.Items {
+		if !strings.HasPrefix(d.Name, prefix) || d.Spec.Template.Spec.NodeName != m.config.flags.nodeName {
+			continue
+		}
+		klog.Infof("Deleting stale MPS control daemon %s", d.Name)
+		err := m.config.clientsets.Core.AppsV1().Deployments(d.Namespace).Delete(ctx, d.Name, metav1.DeleteOptions{PropagationPolicy: &deletePolicy})
+		if err != nil && !errors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete deployment %s: %w", d.Name, err)
+		}
+	}
+	return nil
+}
+
+// mpsConfigHash identifies the MPS settings a control daemon was started with.
+func mpsConfigHash(config *configapi.MpsConfig) (string, error) {
+	data, err := json.Marshal(config)
+	if err != nil {
+		return "", fmt.Errorf("error marshalling MPS config: %w", err)
+	}
+	hash := sha256.Sum256(data)
+	return hex.EncodeToString(hash[:]), nil
 }
 
 func (m *MpsManager) IsControlDaemonStopped(ctx context.Context, id string) (bool, error) {
@@ -214,17 +245,43 @@ func (m *MpsManager) IsControlDaemonStopped(ctx context.Context, id string) (boo
 	return false, nil
 }
 
+// mpsDaemonDeletionTimeout bounds how long Start() waits for a terminating
+// daemon; Prepare() calls are serialized, so other claims wait as well.
+var mpsDaemonDeletionTimeout = 30 * time.Second
+
+func (m *MpsControlDaemon) waitForDeploymentDeleted(ctx context.Context) error {
+	return wait.PollUntilContextTimeout(ctx, 500*time.Millisecond, mpsDaemonDeletionTimeout, true, func(ctx context.Context) (bool, error) {
+		_, err := m.manager.config.clientsets.Core.AppsV1().Deployments(m.namespace).Get(ctx, m.name, metav1.GetOptions{})
+		// Keep polling through transient API errors until the timeout.
+		return errors.IsNotFound(err), nil
+	})
+}
+
 func (m *MpsControlDaemon) GetID() string {
 	return m.id
 }
 
 func (m *MpsControlDaemon) Start(ctx context.Context, config *configapi.MpsConfig) error {
-	isStarted, err := m.manager.IsControlDaemonStarted(ctx, m.id)
+	configHash, err := mpsConfigHash(config)
 	if err != nil {
-		return fmt.Errorf("error checking if control daemon already started: %w", err)
+		return err
 	}
 
-	if isStarted {
+	existing, err := m.manager.config.clientsets.Core.AppsV1().Deployments(m.namespace).Get(ctx, m.name, metav1.GetOptions{})
+	switch {
+	case errors.IsNotFound(err):
+	case err != nil:
+		return fmt.Errorf("failed to get deployment: %w", err)
+	case existing.DeletionTimestamp != nil:
+		// The last claim on the device just stopped this daemon. Wait for it
+		// here: the kubelet would only retry the claim about a minute later.
+		if err := m.waitForDeploymentDeleted(ctx); err != nil {
+			return fmt.Errorf("MPS control daemon %s is terminating: %w", m.name, err)
+		}
+	case existing.Annotations[MpsConfigHashAnnotation] != "" && existing.Annotations[MpsConfigHashAnnotation] != configHash:
+		// Daemons created before this annotation existed carry no hash.
+		return fmt.Errorf("MPS control daemon %s is running with a different MPS configuration", m.name)
+	default:
 		return nil
 	}
 
@@ -278,6 +335,7 @@ func (m *MpsControlDaemon) Start(ctx context.Context, config *configapi.MpsConfi
 	if err != nil {
 		return err
 	}
+	metav1.SetMetaDataAnnotation(&deployment.ObjectMeta, MpsConfigHashAnnotation, configHash)
 
 	err = os.MkdirAll(m.shmDir, 0755)
 	if err != nil {
@@ -404,6 +462,31 @@ func (m *MpsControlDaemon) AssertReady(ctx context.Context) error {
 			return nil
 		},
 	)
+}
+
+// mpsClientLimitEdits turns the capacity that an allocation result consumes on
+// a shared device into MPS client limits, so that the quota the scheduler
+// accounts for also applies on the GPU. Client limits can only lower the
+// daemon's limits, and they apply to each process of the claim's containers.
+// sharesOption is the --consumable-shares value; only a share count publishes
+// "shares".
+func mpsClientLimitEdits(result *resourceapi.DeviceRequestAllocationResult, uuid string, sharesOption string) (*cdiapi.ContainerEdits, error) {
+	var env []string
+
+	if memory, ok := result.ConsumedCapacity["memory"]; ok && memory.Sign() > 0 {
+		limits, err := configapi.MpsPerDevicePinnedMemoryLimit{uuid: memory}.Normalize([]string{uuid}, nil)
+		if err != nil {
+			return nil, fmt.Errorf("invalid consumed memory %s: %w", memory.String(), err)
+		}
+		env = append(env, fmt.Sprintf("CUDA_MPS_PINNED_DEVICE_MEM_LIMIT=%s=%s", uuid, limits[uuid]))
+	}
+
+	totalShares, err := strconv.ParseInt(strings.TrimSpace(sharesOption), 10, 64)
+	if shares, ok := result.ConsumedCapacity["shares"]; ok && shares.Sign() > 0 && err == nil && totalShares > 0 {
+		env = append(env, fmt.Sprintf("CUDA_MPS_ACTIVE_THREAD_PERCENTAGE=%d", max(1, shares.Value()*100/totalShares)))
+	}
+
+	return &cdiapi.ContainerEdits{ContainerEdits: &cdispec.ContainerEdits{Env: env}}, nil
 }
 
 func (m *MpsControlDaemon) GetCDIContainerEdits() *cdiapi.ContainerEdits {
