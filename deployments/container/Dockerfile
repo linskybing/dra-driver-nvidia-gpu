@@ -94,8 +94,9 @@ RUN --mount=type=cache,target=/mc/go/build-cache,id=gocache \
     time make CC=${cc} GOARCH=${TARGETARCH} GO_MOD=${GO_MOD} PREFIX=/artifacts cmds
 
 # Build nvidia-cdi-hook from the toolkit version in go.mod with this Go
-# toolchain, so the shipped hook carries the same Go security fixes as the
-# driver binaries; the copy in the toolkit image can lag behind.
+# toolchain, so the shipped hook carries this Go's standard-library fixes; the
+# copy in the toolkit image can lag behind. Its module dependencies are the
+# toolkit's own, not this repository's go.mod versions.
 RUN --mount=type=cache,target=/mc/go/build-cache,id=gocache \
     --mount=type=cache,target=/mc/go/pkg/mod,id=gomodcache \
     case "$TARGETARCH" in "$BUILDARCH") cc=gcc;; arm64) cc=aarch64-linux-gnu-gcc;; amd64) cc=x86_64-linux-gnu-gcc;; esac && \
